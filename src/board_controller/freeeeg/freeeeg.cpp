@@ -10,11 +10,30 @@
 #include "timestamp.h"
 
 
+// CRC-8, polynomial 0x07, initial value 0: the FreeEEG32 info record's check byte.
+static unsigned char crc8 (const unsigned char *data, int length)
+{
+    unsigned char crc = 0;
+    for (int i = 0; i < length; i++)
+    {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+        {
+            crc = (unsigned char)((crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1));
+        }
+    }
+    return crc;
+}
+
+
 constexpr int FreeEEG::start_byte;
 constexpr int FreeEEG::end_byte;
 constexpr int FreeEEG::classic_size;
 constexpr int FreeEEG::extended_ppg_size;
 constexpr int FreeEEG::extended_size;
+constexpr int FreeEEG::info_size;
+constexpr int FreeEEG::info_record_size;
+constexpr int FreeEEG::info_magic;
 constexpr double FreeEEG::accel_scale;
 constexpr double FreeEEG::gyro_scale;
 constexpr double FreeEEG::ads_gain;
@@ -153,6 +172,13 @@ void FreeEEG::read_thread ()
     int learned_size = 0; // FreeEEG32: size of the last frame, for firmware with other sizes
     int extended_seen = 0; // FreeEEG32: the extended size this firmware sends, once seen
     int resyncs = 0;
+    // FreeEEG32 info record, collected one byte per 135-byte frame; the rows hold the last
+    // record whose magic and CRC check out (0 until then)
+    unsigned char info[FreeEEG::info_record_size] = {0};
+    unsigned int info_have = 0; // bit i: info[i] received
+    double info_format = 0.0;
+    double info_firmware = 0.0;
+    double info_build = 0.0;
 
     std::vector<int> eeg_channels = board_descr["default"]["eeg_channels"];
     std::vector<int> ppg_channels;
@@ -189,7 +215,7 @@ void FreeEEG::read_thread ()
             // FreeEEG32: no frame ended where one had to, so the frame boundaries are lost;
             // start over at the next 0xC0 0xA0 pair
             if (exact_frame_length && first_package_received &&
-                pos > std::max (FreeEEG::extended_size, learned_size))
+                pos > std::max (FreeEEG::info_size, learned_size))
             {
                 first_package_received = false;
                 extended_seen = 0;
@@ -206,7 +232,7 @@ void FreeEEG::read_thread ()
                 continue;
             }
             learned_size = pos;
-            if ((pos == FreeEEG::extended_ppg_size) || (pos == FreeEEG::extended_size))
+            if (FreeEEG::is_extended_size (pos))
             {
                 extended_seen = pos;
             }
@@ -222,11 +248,25 @@ void FreeEEG::read_thread ()
                 // counter, 114-115 ping ID, 116-117 pulse offset in us after DRDY, 118 flags
                 // (bit 5 motion stale). All big-endian, unsigned. 134-byte frames add 119-124
                 // accel X/Y/Z, 125-130 gyro X/Y/Z (signed 16 bit, big-endian), 131 motion
-                // counter. Classic frames carry none of it: rows stay 0, as do the motion rows
-                // for 121-byte frames.
-                bool extended =
-                    (pos == FreeEEG::extended_ppg_size) || (pos == FreeEEG::extended_size);
-                bool motion = (pos == FreeEEG::extended_size);
+                // counter. 135-byte frames add 132, the info byte. Classic frames carry none of
+                // it: rows stay 0, as do the motion rows for 121-byte frames.
+                bool extended = FreeEEG::is_extended_size (pos);
+                bool motion = (pos == FreeEEG::extended_size) || (pos == FreeEEG::info_size);
+                if (pos == FreeEEG::info_size)
+                {
+                    int index = b[0] & (FreeEEG::info_record_size - 1);
+                    info[index] = b[132];
+                    info_have |= 1u << index;
+                    if (info_have == 0xFFFFu && info[0] == FreeEEG::info_magic &&
+                        crc8 (info, FreeEEG::info_record_size - 1) ==
+                            info[FreeEEG::info_record_size - 1])
+                    {
+                        info_format = (double)info[1];
+                        info_firmware = info[2] * 10000.0 + info[3] * 100.0 + info[4];
+                        info_build = (double)(((uint32_t)info[5] << 24) |
+                            ((uint32_t)info[6] << 16) | ((uint32_t)info[7] << 8) | info[8]);
+                    }
+                }
                 for (int i = 0; i < 3; i++)
                 {
                     package[accel_channels[i]] = motion
@@ -254,6 +294,9 @@ void FreeEEG::read_thread ()
                 package[other_channels[3]] = extended ? (double)((b[116] << 8) | b[117]) : 0.0;
                 package[other_channels[4]] = extended ? (double)b[118] : 0.0;
                 package[other_channels[5]] = extended ? board_id : 0.0;
+                package[other_channels[7]] = info_format;
+                package[other_channels[8]] = info_firmware;
+                package[other_channels[9]] = info_build;
             }
             package[board_descr["default"]["timestamp_channel"].get<int> ()] = get_timestamp ();
             push_package (package);
@@ -281,13 +324,13 @@ bool FreeEEG::is_frame_end (int pos, int learned_size, int extended_seen, bool s
         return pos >= 1;
     }
     // Firmware sends classic frames and one extended size (121 bytes before the motion sensor,
-    // 134 since). Once one extended size was seen only that one counts: in a 134-byte frame
-    // accel X = 0xC0A0 puts a pair where a 121-byte frame ends.
+    // 134 since, 135 since the info byte). Once one extended size was seen only that one counts:
+    // in a 134-byte frame accel X = 0xC0A0 puts a pair where a 121-byte frame ends.
     if (pos == FreeEEG::classic_size)
     {
         return true;
     }
-    if ((pos == FreeEEG::extended_ppg_size) || (pos == FreeEEG::extended_size))
+    if (FreeEEG::is_extended_size (pos))
     {
         return (extended_seen == 0) || (pos == extended_seen);
     }

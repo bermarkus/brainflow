@@ -17,12 +17,14 @@ class Listener(threading.Thread):
         self.need_stop = False
 
     def run(self):
-        # FREEEEG32_EMULATOR_EXTENDED=1 sends 134-byte frames with board ID, PPG and motion data,
-        # FREEEEG32_EMULATOR_EXTENDED=121 the 121-byte frames of firmware before the motion sensor
+        # FREEEEG32_EMULATOR_EXTENDED=1 sends 135-byte frames with board ID, PPG, motion data and
+        # the info byte (firmware 1.0.0), 134 the frames of firmware before the info byte, 121
+        # those of firmware before the motion sensor
         mode = os.environ.get('FREEEEG32_EMULATOR_EXTENDED', '0')
-        extended = mode in ('1', '121', '134')
-        motion = mode in ('1', '134')
-        self.writer_process = FreeEEG32Writer(self.port, 0.005, self.write, extended, motion)
+        extended = mode in ('1', '121', '134', '135')
+        motion = mode in ('1', '134', '135')
+        info = mode in ('1', '135')
+        self.writer_process = FreeEEG32Writer(self.port, 0.005, self.write, extended, motion, info)
         self.writer_process.daemon = True
         self.writer_process.start()
         time.sleep(10)
@@ -35,17 +37,32 @@ class FreeEEG32Writer(threading.Thread):
     # Extended frames put the board ID in the 6 aux bytes and add 16 bytes before the 0xC0:
     # PPG red/IR/green (24-bit), PPG counter, sync pulse counter, ping ID, pulse offset, flags
     # (121 bytes). Current firmware adds accel X/Y/Z and gyro X/Y/Z (signed 16-bit) and a motion
-    # counter (134 bytes).
+    # counter (134 bytes). Firmware 1.0.0 adds an info byte, byte (sequence & 15) of a 16-byte
+    # info record (135 bytes).
     board_id = bytes([0x31, 0x5A, 0x34, 0x79, 0x33, 0x32])
 
-    def __init__(self, port, delay, write, extended=False, motion=False):
+    @staticmethod
+    def info_record():
+        # magic, format 1, firmware 1.0.0, build e7f32d45, features (PPG input, sync input,
+        # motion sensor), 512 Hz, reserved, CRC-8 (poly 0x07, init 0)
+        record = [0xF3, 1, 1, 0, 0, 0xE7, 0xF3, 0x2D, 0x45, 0x07, 0x02, 0x00, 0, 0, 0]
+        crc = 0
+        for byte in record:
+            crc ^= byte
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+        return record + [crc]
+
+    def __init__(self, port, delay, write, extended=False, motion=False, info=False):
         threading.Thread.__init__(self)
         self.port = port
         self.write = write
         self.delay = delay
         self.extended = extended
         self.motion = extended and motion
-        self.package_size = (134 if self.motion else 121) if extended else 105
+        self.info = self.motion and info
+        self.package_size = (135 if self.info else 134 if self.motion else 121) if extended else 105
+        self.record = self.info_record()
         self.package_num = 0
         self.frames = 0
         self.need_data = True
@@ -81,6 +98,8 @@ class FreeEEG32Writer(threading.Thread):
                     for v in (ax, -50, 8197, 100, -16224, -3):
                         package.extend(list((v & 0xFFFF).to_bytes(2, 'big')))
                     package.append(sample % 256)  # motion counter
+                if self.info:
+                    package.append(self.record[self.package_num % 16])  # info byte
             else:
                 for i in range(2, self.package_size - 1):
                     package.append(i)
