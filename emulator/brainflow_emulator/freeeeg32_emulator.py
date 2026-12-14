@@ -19,11 +19,12 @@ class Listener(threading.Thread):
     def run(self):
         # FREEEEG32_EMULATOR_EXTENDED=1 sends 135-byte frames with board ID, PPG, motion data and
         # the info byte (firmware 1.0.0), 134 the frames of firmware before the info byte, 121
-        # those of firmware before the motion sensor
+        # those of firmware before the motion sensor, 105 classic frames with the info byte
+        # (firmware 1.1.0); 0, the default, classic frames with filler in the aux bytes
         mode = os.environ.get('FREEEEG32_EMULATOR_EXTENDED', '0')
         extended = mode in ('1', '121', '134', '135')
         motion = mode in ('1', '134', '135')
-        info = mode in ('1', '135')
+        info = mode in ('1', '135', '105')
         self.writer_process = FreeEEG32Writer(self.port, 0.005, self.write, extended, motion, info)
         self.writer_process.daemon = True
         self.writer_process.start()
@@ -60,7 +61,7 @@ class FreeEEG32Writer(threading.Thread):
         self.delay = delay
         self.extended = extended
         self.motion = extended and motion
-        self.info = self.motion and info
+        self.info = (self.motion or not extended) and info
         self.package_size = (135 if self.info else 134 if self.motion else 121) if extended else 105
         self.record = self.info_record()
         self.package_num = 0
@@ -103,6 +104,8 @@ class FreeEEG32Writer(threading.Thread):
             else:
                 for i in range(2, self.package_size - 1):
                     package.append(i)
+                if self.info:
+                    package[103] = self.record[self.package_num % 16]  # info byte
             package.append(0xC0)
             logging.info(bytes(package))
             self.write(self.port, bytes(package))

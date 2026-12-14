@@ -172,10 +172,12 @@ void FreeEEG::read_thread ()
     int learned_size = 0; // FreeEEG32: size of the last frame, for firmware with other sizes
     int extended_seen = 0; // FreeEEG32: the extended size this firmware sends, once seen
     int resyncs = 0;
-    // FreeEEG32 info record, collected one byte per 135-byte frame; the rows hold the last
-    // record whose magic and CRC check out (0 until then)
-    unsigned char info[FreeEEG::info_record_size] = {0};
-    unsigned int info_have = 0; // bit i: info[i] received
+    // FreeEEG32 info record, collected one byte per frame: from 135-byte frames and, firmware
+    // 1.1.0 on, from classic ones. Each kind collects its own, so the zero aux byte of older
+    // firmware's classic frames never mixes into a record. The rows hold the last record whose
+    // magic and CRC check out (0 until then).
+    unsigned char info[2][FreeEEG::info_record_size] = {{0}};
+    unsigned int info_have[2] = {0, 0}; // bit i: info[kind][i] received
     double info_format = 0.0;
     double info_firmware = 0.0;
     double info_build = 0.0;
@@ -249,22 +251,25 @@ void FreeEEG::read_thread ()
                 // (bit 5 motion stale). All big-endian, unsigned. 134-byte frames add 119-124
                 // accel X/Y/Z, 125-130 gyro X/Y/Z (signed 16 bit, big-endian), 131 motion
                 // counter. 135-byte frames add 132, the info byte. Classic frames carry none of
-                // it: rows stay 0, as do the motion rows for 121-byte frames.
+                // it, except the info byte at 102 (firmware 1.1.0 on): those rows stay 0, as do
+                // the motion rows for 121-byte frames.
                 bool extended = FreeEEG::is_extended_size (pos);
                 bool motion = (pos == FreeEEG::extended_size) || (pos == FreeEEG::info_size);
-                if (pos == FreeEEG::info_size)
+                if ((pos == FreeEEG::info_size) || (pos == FreeEEG::classic_size))
                 {
+                    int kind = (pos == FreeEEG::info_size) ? 0 : 1;
+                    unsigned char *record = info[kind];
                     int index = b[0] & (FreeEEG::info_record_size - 1);
-                    info[index] = b[132];
-                    info_have |= 1u << index;
-                    if (info_have == 0xFFFFu && info[0] == FreeEEG::info_magic &&
-                        crc8 (info, FreeEEG::info_record_size - 1) ==
-                            info[FreeEEG::info_record_size - 1])
+                    record[index] = b[kind == 0 ? 132 : 102];
+                    info_have[kind] |= 1u << index;
+                    if (info_have[kind] == 0xFFFFu && record[0] == FreeEEG::info_magic &&
+                        crc8 (record, FreeEEG::info_record_size - 1) ==
+                            record[FreeEEG::info_record_size - 1])
                     {
-                        info_format = (double)info[1];
-                        info_firmware = info[2] * 10000.0 + info[3] * 100.0 + info[4];
-                        info_build = (double)(((uint32_t)info[5] << 24) |
-                            ((uint32_t)info[6] << 16) | ((uint32_t)info[7] << 8) | info[8]);
+                        info_format = (double)record[1];
+                        info_firmware = record[2] * 10000.0 + record[3] * 100.0 + record[4];
+                        info_build = (double)(((uint32_t)record[5] << 24) |
+                            ((uint32_t)record[6] << 16) | ((uint32_t)record[7] << 8) | record[8]);
                     }
                 }
                 for (int i = 0; i < 3; i++)

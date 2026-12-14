@@ -46,7 +46,8 @@ public:
     // (121-byte frames, firmware before the motion sensor). Current firmware adds 13 more:
     // accel X/Y/Z, gyro X/Y/Z (16-bit each), motion counter (134-byte frames). Firmware 1.0.0
     // adds an info byte before the 0xC0 (135-byte frames): byte (sequence number & 15) of a
-    // 16-byte info record with the firmware version and build.
+    // 16-byte info record with the firmware version and build. Firmware 1.1.0 also puts it in
+    // the last aux byte of classic frames (offset 102 after the header; 0 before).
     static constexpr int classic_size = 1 + 32 * 3 + 6 + 1;
     static constexpr int extended_ppg_size = classic_size + 16;
     static constexpr int extended_size = extended_ppg_size + 13;
